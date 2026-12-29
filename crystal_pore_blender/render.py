@@ -1,6 +1,7 @@
 """Run with Blender's --python, then -- --data ... --mesh ... --style ... --out ..."""
 
 from pathlib import Path
+from runpy import run_path
 import argparse, json, sys
 import numpy as np
 import bpy
@@ -175,20 +176,8 @@ def main():
     elements = set(a["element"] for a in atoms)
     guest_elements = set(a["element"] for g in data["guests"] for a in g["atoms"])
     palette = style.setdefault("palette", {})
-    common = {
-        "H": "#FFFFFF",
-        "C": "#90979E",
-        "N": "#537DCE",
-        "O": "#DF493C",
-        "F": "#73CF87",
-        "P": "#E49A50",
-        "S": "#EAC452",
-        "Cl": "#6ABB76",
-        "Br": "#AD5D43",
-        "I": "#9871BA",
-        "Si": "#BDA98C",
-        "B": "#D7A6A6",
-    }
+    # Blender executes this file directly, outside the package import path.
+    common = run_path(str(Path(__file__).with_name("constants.py")))["COLORS"]
     for e in elements | guest_elements:
         palette.setdefault(e, common.get(e, "#A7B0B9"))
         style.setdefault("framework_radii_A", {}).setdefault(

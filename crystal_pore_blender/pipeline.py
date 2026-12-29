@@ -230,13 +230,26 @@ def fields(F, elements, A, r, probe, step, max_voxels, accessibility="percolatin
             "No selected probe-center space. Try a smaller probe, a prepared guest-free model, or accessibility='all' for isolated cavities."
         )
     # Keep one tree of sampled centers rather than 27+ copies of a large grid.
-    center_tree = cKDTree(frac[centers_mask.ravel()] @ A)
-    distance = np.full(len(X), probe + margin)
-    for T in replicas(A, probe + margin):
-        distance = np.minimum(
-            distance, query_chunks(center_tree, X - T @ A, probe + margin)
-        )
-    contact = (probe - distance).reshape(N).astype(np.float32)
+    grid = X.reshape(*N, 3)
+    center_tree = cKDTree(grid[centers_mask])
+    reach = probe + margin
+    distance = np.full(tuple(N), reach)
+    distance[centers_mask] = 0
+    # For any Cartesian vector of length < reach, bound each fractional component
+    # by the corresponding reciprocal length. Only these slabs can see an image.
+    pad = np.ceil(reach * np.linalg.norm(np.linalg.inv(A), axis=0) * N).astype(int)
+    for T in replicas(A, reach):
+        lo = np.maximum(0, T * N - pad)
+        hi = np.minimum(N, (T + 1) * N + pad)
+        if np.any(lo >= hi):
+            continue
+        region = tuple(map(slice, lo, hi))
+        block = distance[region]
+        active = block > 0
+        if active.any():
+            nearest = query_chunks(center_tree, grid[region][active] - T @ A, reach)
+            block[active] = np.minimum(block[active], nearest)
+    contact = (probe - distance).astype(np.float32)
     # Mask out isolated centers when drawing a percolating probe-center surface.
     center_level = clearance - probe
     center_level[(center_level >= 0) & ~centers_mask] = -margin
@@ -246,7 +259,8 @@ def fields(F, elements, A, r, probe, step, max_voxels, accessibility="percolatin
 def compute(job, out):
     source, data, removed, all_radii = validate_job(job)
     A = np.asarray(data["lattice_A"])
-    retained = [i for i in range(len(source)) if i not in set(removed)]
+    excluded = set(removed)
+    retained = [i for i in range(len(source)) if i not in excluded]
     F = np.asarray([data["atoms"][i]["fractional"] for i in retained])
     els = [data["atoms"][i]["element"] for i in retained]
     r = {e: all_radii[e] for e in set(els)}
@@ -358,7 +372,9 @@ def compute(job, out):
 
 def gentle_smooth(V, F):
     edges = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
-    unique, count = np.unique(edges, axis=0, return_counts=True)
+    # Sorted linear indices give the same vertex-pair order as a row-wise unique.
+    keys, count = np.unique(np.ravel_multi_index(edges.T, (len(V), len(V))), return_counts=True)
+    unique = np.column_stack(np.divmod(keys, len(V)))
     boundary = np.unique(unique[count == 1])
     matrix = coo_matrix(
         (
@@ -444,13 +460,15 @@ def molecular_templates(atoms, lattice, job, excluded):
         if i not in excluded and a["element"] not in job.get("node_elements", [])
     ]
     adjacency = {i: [] for i in ids}
-    for i, j in itertools.combinations(ids, 2):
-        d, T = lattice.get_distance_and_image(
-            atoms[i]["fractional"], atoms[j]["fractional"]
-        )
-        if 0.35 < d <= bond_limit(atoms[i]["element"], atoms[j]["element"], job):
-            adjacency[i].append(j)
-            adjacency[j].append(i)
+    coords = np.asarray([atoms[i]["fractional"] for i in ids])
+    elements = [atoms[i]["element"] for i in ids]
+    limits = {(a, b): bond_limit(a, b, job) for a in set(elements) for b in set(elements)}
+    for pos, i in enumerate(ids[:-1]):
+        distances = lattice.get_all_distances(coords[pos : pos + 1], coords[pos + 1 :])[0]
+        for k, d in enumerate(distances, pos + 1):
+            if 0.35 < d <= limits[elements[pos], elements[k]]:
+                adjacency[i].append(ids[k])
+                adjacency[ids[k]].append(i)
     seen, result = set(), []
     for start in ids:
         if start in seen:
@@ -681,15 +699,11 @@ def make_bonds(records, job):
     if not records:
         return []
     elements = sorted(set(a["element"] for a in records))
-    limits = [bond_limit(a, b, job) for a in elements for b in elements]
+    limits = {(a, b): bond_limit(a, b, job) for a in elements for b in elements}
     X = np.asarray([a["position_A"] for a in records])
     result = []
-    for i, j in sorted(cKDTree(X).query_pairs(max(limits, default=0))):
+    for i, j in sorted(cKDTree(X).query_pairs(max(limits.values(), default=0))):
         distance = float(np.linalg.norm(X[i] - X[j]))
-        if (
-            0.35
-            < distance
-            <= bond_limit(records[i]["element"], records[j]["element"], job)
-        ):
+        if 0.35 < distance <= limits[records[i]["element"], records[j]["element"]]:
             result.append([i, j, distance])
     return result

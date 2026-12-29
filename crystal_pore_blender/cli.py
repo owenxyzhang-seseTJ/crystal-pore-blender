@@ -190,6 +190,16 @@ def run(job, out, args):
     return result
 
 
+def _render_options(item):
+    item.add_argument("--blender")
+    item.add_argument("--style", type=Path)
+    item.add_argument("--mode", choices=("full", "cutaway"), default="full")
+    item.add_argument("--view", choices=("free", "side", "end"), default="free")
+    item.add_argument(
+        "--section", choices=("longitudinal", "transverse"), default="longitudinal"
+    )
+
+
 def parser():
     p = argparse.ArgumentParser(
         prog="crystal-pore-blender",
@@ -222,15 +232,7 @@ def parser():
             )
             item.add_argument("--no-render", action="store_true")
             item.add_argument("--force", action="store_true")
-            item.add_argument("--blender")
-            item.add_argument("--style", type=Path)
-            item.add_argument("--mode", choices=("full", "cutaway"), default="full")
-            item.add_argument("--view", choices=("free", "side", "end"), default="free")
-            item.add_argument(
-                "--section",
-                choices=("longitudinal", "transverse"),
-                default="longitudinal",
-            )
+            _render_options(item)
             item.add_argument("--probe", type=float)
             item.add_argument("--step", type=float)
             item.add_argument("--surface", choices=("contact", "probe-center"))
@@ -241,13 +243,7 @@ def parser():
     )
     item.add_argument("--display", type=Path, required=True)
     item.add_argument("--out", type=Path, required=True)
-    item.add_argument("--blender")
-    item.add_argument("--style", type=Path)
-    item.add_argument("--mode", choices=("full", "cutaway"), default="full")
-    item.add_argument("--view", choices=("free", "side", "end"), default="free")
-    item.add_argument(
-        "--section", choices=("longitudinal", "transverse"), default="longitudinal"
-    )
+    _render_options(item)
     return p
 
 
