@@ -18,8 +18,8 @@ def find_blender(explicit=None):
         if not Path(result).is_file():
             raise ValueError(f"Blender executable not found: {explicit}")
         return result
-    if shutil.which("blender"):
-        return shutil.which("blender")
+    if executable := shutil.which("blender"):
+        return executable
     candidates = [Path("/Applications/Blender.app/Contents/MacOS/Blender")]
     for root in [os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")]:
         if root:
@@ -121,37 +121,22 @@ def render(display_dir, out, args):
     # Check availability before expensive geometry in run().
     executable = find_blender(args.blender)
     script = Path(__file__).with_name("render.py")
-    command = (
-        [
-            executable,
-            "--background",
-            "--factory-startup",
-            "--disable-autoexec",
-            "--python-exit-code",
-            "1",
-            "--python",
-            str(script),
-            "--",
-        ]
-        if executable
-        else [sys.executable, str(script), "--"]
-    )
-    command += [
-        "--data",
-        str(display_dir / "display.json"),
-        "--mesh",
-        str(display_dir / "pore_mesh.npz"),
-        "--style",
-        str(args.style or Path(__file__).parent / "styles" / "default.json"),
-        "--out",
-        str(out),
-        "--mode",
-        args.mode,
-        "--view",
-        args.view,
-        "--section",
-        args.section,
-    ]
+    if executable:
+        command = [executable, "--background", "--factory-startup", "--disable-autoexec",
+                   "--python-exit-code", "1", "--python"]
+    else:
+        command = [sys.executable]
+    style = args.style or script.parent / "styles" / "default.json"
+    command.extend([
+        str(script), "--",
+        "--data", str(display_dir / "display.json"),
+        "--mesh", str(display_dir / "pore_mesh.npz"),
+        "--style", str(style),
+        "--out", str(out),
+        "--mode", args.mode,
+        "--view", args.view,
+        "--section", args.section,
+    ])
     subprocess.run(command, check=True)
     from .imaging import composite_white
 
@@ -254,6 +239,13 @@ def main():
         if args.command == "doctor":
             result = doctor(args.blender)
             return 0 if result["geometry_ready"] else 1
+        if args.command == "render":
+            if not (find_blender(args.blender) or importlib.util.find_spec("bpy")):
+                raise ValueError(
+                    "Blender is unavailable; run doctor or pass --blender PATH."
+                )
+            render(args.display.resolve(), args.out.resolve(), args)
+            return 0
         from .pipeline import compute, display, dump, intake, load_job, validate_job
 
         if args.command == "init":
@@ -263,12 +255,6 @@ def main():
             args.out.mkdir(parents=True, exist_ok=True)
             dump(args.out / "intake.json", data)
             print(f"Indexed atoms: {len(data['atoms'])}")
-        elif args.command == "render":
-            if not (find_blender(args.blender) or importlib.util.find_spec("bpy")):
-                raise ValueError(
-                    "Blender is unavailable; run doctor or pass --blender PATH."
-                )
-            render(args.display.resolve(), args.out.resolve(), args)
         else:
             job = load_job(args.job) if args.job else {}
             if args.command in ("run", "batch", "demo"):
@@ -281,8 +267,8 @@ def main():
                     ("accessibility", "accessibility"),
                     ("axis", "pore_axis_uvw"),
                 ):
-                    if getattr(args, attr) is not None:
-                        job[key] = getattr(args, attr)
+                    if (value := getattr(args, attr)) is not None:
+                        job[key] = value
                 if args.command == "demo":
                     demo = make_demo(args.out.resolve())
                     demo.update(job)
@@ -297,58 +283,36 @@ def main():
                         raise ValueError(
                             "Batch templates cannot contain source-specific guest indices. Use individual jobs for guest selections."
                         )
-                    records, seen, failed = [], set(), False
-                    for cif in args.cif:
-                        name = Path(cif).stem
-                        if name in seen:
-                            raise ValueError("Batch CIF basenames must be unique.")
-                        seen.add(name)
+                    paths = [Path(cif) for cif in args.cif]
+                    if len({p.stem for p in paths}) != len(paths):
+                        raise ValueError("Batch CIF basenames must be unique.")
                     args.out.mkdir(parents=True, exist_ok=True)
-                    for cif in args.cif:
-                        item = dict(job, cif=str(Path(cif).resolve()))
+                    target = args.out.resolve()
+                    records, failed = [], False
+                    for cif, path in zip(args.cif, paths):
+                        item = dict(job, cif=str(path.resolve()))
                         try:
-                            records.append(
-                                run(item, args.out.resolve() / Path(cif).stem, args)
-                            )
-                        except (
-                            ValueError,
-                            OSError,
-                            subprocess.SubprocessError,
-                        ) as error:
+                            records.append(run(item, target / path.stem, args))
+                        except (ValueError, OSError, subprocess.SubprocessError) as error:
                             failed = True
-                            records.append(
-                                {"cif": cif, "passed": False, "error": str(error)}
-                            )
+                            records.append({"cif": cif, "passed": False, "error": str(error)})
                     dump(args.out / "batch.json", records)
-                    if failed:
-                        return 1
-            elif args.command == "validate":
-                _, data, removed, radii = validate_job(job)
-                print(
-                    json.dumps(
-                        {
-                            "valid": True,
-                            "atoms": len(data["atoms"]),
-                            "removed_atoms": len(removed),
-                            "vdw_radii_A": radii,
-                        }
-                    )
-                )
-            elif args.command == "compute":
-                print(json.dumps(compute(job, args.out.resolve())))
+                    return int(failed)
             else:
-                print(
-                    json.dumps(
-                        display(job, args.calculation.resolve(), args.out.resolve())
-                    )
-                )
-    except (
-        ValueError,
-        OSError,
-        KeyError,
-        ImportError,
-        subprocess.SubprocessError,
-    ) as error:
+                if args.command == "validate":
+                    _, data, removed, radii = validate_job(job)
+                    result = {
+                        "valid": True,
+                        "atoms": len(data["atoms"]),
+                        "removed_atoms": len(removed),
+                        "vdw_radii_A": radii,
+                    }
+                elif args.command == "compute":
+                    result = compute(job, args.out.resolve())
+                else:
+                    result = display(job, args.calculation.resolve(), args.out.resolve())
+                print(json.dumps(result))
+    except (ValueError, OSError, KeyError, ImportError, subprocess.SubprocessError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0

@@ -14,6 +14,7 @@ import warnings
 import numpy as np
 from pymatgen.core import Element, Lattice, Structure
 from pymatgen.io.cif import CifParser
+from pymatgen.util.coord import pbc_shortest_vectors
 from scipy.ndimage import label
 from scipy.sparse import coo_matrix
 from scipy.spatial import cKDTree
@@ -421,23 +422,36 @@ def bond_limit(e1, e2, job):
     return 1.15 * (a + b) if a is not None and b is not None else 0
 
 
+def _bonded_pairs(coords, elements, lattice, job):
+    # Keep only one row of periodic vectors, in the same order as pairwise queries.
+    limits = {}
+    for i, element in enumerate(elements[:-1]):
+        vectors, d2 = pbc_shortest_vectors(lattice, coords[i], coords[i + 1:], return_d2=True)
+        for j, distance in enumerate(np.sqrt(d2[0]), i + 1):
+            if distance > 0.35:
+                key = element, elements[j]
+                if key not in limits:
+                    limits[key] = bond_limit(*key, job)
+                if distance <= limits[key]:
+                    yield i, j, vectors[0, j - i - 1]
+
+
 def unwrap_group(ids, atoms, lattice, job):
     """Unwrap a finite molecule by its periodic bond graph, not nearest anchor images."""
     F = np.asarray([atoms[i]["fractional"] for i in ids])
     edges = {i: [] for i in range(len(ids))}
-    for i, j in itertools.combinations(range(len(ids)), 2):
-        distance, T = lattice.get_distance_and_image(F[i], F[j])
-        if (
-            0.35
-            < distance
-            <= bond_limit(atoms[ids[i]]["element"], atoms[ids[j]]["element"], job)
-        ):
-            edges[i].append((j, T))
-            edges[j].append((i, -T))
-    shifts, stack = {0: np.zeros(3, int)}, [0]
+    elements = [atoms[i]["element"] for i in ids]
+    for i, j, vector in _bonded_pairs(F, elements, lattice, job):
+        # Recover the same image as Lattice.get_distance_and_image.
+        T = np.rint(lattice.get_fractional_coords(vector) + F[i] - F[j]).astype(int)
+        edges[i].append((j, T))
+        edges[j].append((i, -T))
+    shifts, stack = {0: np.zeros(3, int)}, [(0, None)]
     while stack:
-        i = stack.pop()
+        i, parent = stack.pop()
         for j, T in edges[i]:
+            if j == parent:
+                continue  # This edge was used to assign the current image.
             proposed = shifts[i] + T
             if j in shifts and not np.array_equal(shifts[j], proposed):
                 raise ValueError(
@@ -445,7 +459,7 @@ def unwrap_group(ids, atoms, lattice, job):
                 )
             if j not in shifts:
                 shifts[j] = proposed
-                stack.append(j)
+                stack.append((j, i))
     if len(shifts) != len(ids):
         raise ValueError(
             "Guest group is disconnected with current bond cutoffs; adjust bond_cutoffs_A or split groups."
@@ -462,13 +476,9 @@ def molecular_templates(atoms, lattice, job, excluded):
     adjacency = {i: [] for i in ids}
     coords = np.asarray([atoms[i]["fractional"] for i in ids])
     elements = [atoms[i]["element"] for i in ids]
-    limits = {(a, b): bond_limit(a, b, job) for a in set(elements) for b in set(elements)}
-    for pos, i in enumerate(ids[:-1]):
-        distances = lattice.get_all_distances(coords[pos : pos + 1], coords[pos + 1 :])[0]
-        for k, d in enumerate(distances, pos + 1):
-            if 0.35 < d <= limits[elements[pos], elements[k]]:
-                adjacency[i].append(ids[k])
-                adjacency[ids[k]].append(i)
+    for i, j, _ in _bonded_pairs(coords, elements, lattice, job):
+        adjacency[ids[i]].append(ids[j])
+        adjacency[ids[j]].append(ids[i])
     seen, result = set(), []
     for start in ids:
         if start in seen:
